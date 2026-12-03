@@ -1257,7 +1257,11 @@ describe('Api client', function() {
         it('should login users with correct credentials', function() {
 
             let spy = this.sandbox.spy(this.callbacks, 'success');
-            let setStub = this.sandbox.stub(this.storage, 'set');
+            let stored = {};
+            let setStub = this.sandbox.stub(this.storage, 'set').callsFake((key, value) => {
+                stored[key] = value;
+            });
+            this.sandbox.stub(this.storage, 'get').callsFake((key) => stored[key]);
             let requestBody;
             let extraInfo = {
                 'uuid': 'xyz',
@@ -1690,6 +1694,1445 @@ describe('Api client', function() {
                 });
             });
         });
+    });
+
+    describe('Token refresh during QRR (SUS-1163)', function() {
+        let json = {'Content-Type': 'application/json'};
+        let invalidGrant = JSON.stringify({error: 'invalid_grant', error_description: 'expired'});
+        let qrrBody = JSON.stringify({error: 'qrr_in_progress', error_message: 'maintenance'});
+        let tokenUrl = '/rest/v10/oauth2/token?platform=';
+
+        let headers = function(extra) {
+            return _.extend({}, json, extra || {});
+        };
+
+        let tokenRequests = function(xhr) {
+            return _.filter(xhr.requests, function(r) {
+                return r.url === tokenUrl;
+            });
+        };
+
+        let fakeCrosstab = function(deliverToMaster, deferReady) {
+            let handlers = {};
+            let ready = [];
+            let ct = function(cb) {
+                if (deferReady) {
+                    ready.push(cb);
+                } else {
+                    cb();
+                }
+            };
+            ct.becomeReady = function() {
+                _.each(ready.splice(0), function(cb) {
+                    cb();
+                });
+            };
+            ct.count = function(e) {
+                return (handlers[e] || []).length;
+            };
+            ct.supported = true;
+            ct.sent = [];
+            ct.masterSent = [];
+            ct.on = function(e, h) {
+                (handlers[e] = handlers[e] || []).push(h);
+            };
+            ct.off = function(e, h) {
+                if (arguments.length < 2) {
+                    delete handlers[e];
+                    return;
+                }
+                // As real crosstab: spliced in place, even mid-emit.
+                let list = handlers[e] || [];
+                let i = list.indexOf(h);
+                if (i !== -1) {
+                    list.splice(i, 1);
+                }
+            };
+            // As real crosstab: the live array, its length read once, so a
+            // listener removed mid-emit makes the next one be skipped.
+            let deliver = function(e, d) {
+                let list = handlers[e] || [];
+                let n = list.length;
+                for (let i = 0; i < n; i++) {
+                    if (typeof list[i] === 'function') {
+                        list[i]({data: d});
+                    }
+                }
+            };
+            ct.broadcast = function(e, d) {
+                ct.sent.push([e, d]);
+                deliver(e, d);
+            };
+            ct.emit = deliver;
+            // A new master was promoted (the old one closed).
+            ct.promote = function() {
+                ct.emit('tabPromoted', 'tab2');
+            };
+            ct.broadcastMaster = function(e, d) {
+                ct.masterSent.push([e, d]);
+                if (deliverToMaster) {
+                    _.each((handlers[e] || []).slice(), function(h) {
+                        h({data: d});
+                    });
+                }
+            };
+            return ct;
+        };
+
+        beforeEach(function() {
+            this.clock = sinon.useFakeTimers();
+            sinon.stub(Math, 'random').returns(0);
+            this.sandbox.stub(this.storage, 'get')
+                .withArgs('AuthAccessToken').returns('xyz')
+                .withArgs('AuthRefreshToken').returns('qwe');
+            this.cutSpy = this.sandbox.spy(this.storage, 'cut');
+            this.sandbox.stub(this.storage, 'set');
+            this.xhr = nise.fakeServer.create();
+            this.cb = {success: sinon.spy(), error: sinon.spy(), complete: sinon.spy()};
+            this.hadCrosstab = 'crosstab' in window;
+            this.originalCrosstab = window.crosstab;
+        });
+
+        afterEach(function() {
+            this.xhr.restore();
+            this.clock.restore();
+            if (this.hadCrosstab) {
+                window.crosstab = this.originalCrosstab;
+            } else {
+                delete window.crosstab;
+            }
+        });
+
+        it('R1: keeps the queue through a 503 qrr_in_progress refresh and replays it once', function() {
+            this.api.records('read', 'Accounts', null, null, this.cb);
+            this.xhr.requests[0].respond(401, json, invalidGrant);
+
+            expect(this.xhr.requests[1].url).toBe(tokenUrl);
+            this.xhr.requests[1].respond(503, headers({'Retry-After': '10'}), qrrBody);
+
+            sinon.assert.notCalled(this.cutSpy);
+            sinon.assert.notCalled(this.cb.error);
+            sinon.assert.notCalled(this.cb.complete);
+
+            this.clock.tick(9999);
+            expect(this.xhr.requests.length).toBe(2);
+            this.clock.tick(1);
+            expect(this.xhr.requests[2].url).toBe(tokenUrl);
+            this.xhr.requests[2].respond(200, json,
+                JSON.stringify(this.fixtures['/rest/v10/oauth2/token'].POST.response));
+
+            expect(this.xhr.requests[3].url).toBe('/rest/v10/Accounts');
+            this.xhr.requests[3].respond(200, json, JSON.stringify(this.fixtures['/rest/v10/Accounts'].GET.response));
+
+            expect(this.xhr.requests.length).toBe(4);
+            sinon.assert.calledOnce(this.cb.success);
+            sinon.assert.calledOnce(this.cb.complete);
+            sinon.assert.notCalled(this.cb.error);
+            sinon.assert.notCalled(this.cutSpy);
+        });
+
+        it('R1b: queues requests that 401 while the refresh is waiting to retry', function() {
+            this.api.records('read', 'Accounts', null, null, this.cb);
+            this.xhr.requests[0].respond(401, json, invalidGrant);
+            this.xhr.requests[1].respond(503, headers({'Retry-After': '10'}), qrrBody);
+
+            this.api.records('read', 'Bugs', null, null, this.cb);
+            this.xhr.requests[2].respond(401, json, invalidGrant);
+            expect(tokenRequests(this.xhr).length).toBe(1);
+
+            this.clock.tick(10000);
+            expect(tokenRequests(this.xhr).length).toBe(2);
+        });
+
+        it('R2: login(refresh) keeps the tokens on a 503 qrr_in_progress and retries', function() {
+            this.api.login(null, {refresh: true}, this.cb);
+            this.xhr.requests[0].respond(503, json, qrrBody);
+
+            sinon.assert.notCalled(this.cutSpy);
+            sinon.assert.notCalled(this.cb.error);
+            this.clock.tick(5000);
+            expect(this.xhr.requests.length).toBe(2);
+        });
+
+        it('R3: login(refresh) clears the tokens on invalid_grant and does not retry', function() {
+            this.api.login(null, {refresh: true}, this.cb);
+            this.xhr.requests[0].respond(400, headers({'Retry-After': '1'}), invalidGrant);
+
+            sinon.assert.called(this.cutSpy);
+            sinon.assert.calledOnce(this.cb.error);
+            this.clock.tick(60000);
+            expect(this.xhr.requests.length).toBe(1);
+        });
+
+        it('R4: retries a 429 carrying Retry-After', function() {
+            this.api.login(null, {refresh: true}, this.cb);
+            this.xhr.requests[0].respond(429, headers({'Retry-After': '2'}), JSON.stringify({error: 'too_many'}));
+
+            sinon.assert.notCalled(this.cb.error);
+            this.clock.tick(2000);
+            expect(this.xhr.requests.length).toBe(2);
+        });
+
+        it('R5: a 500 without a hint keeps the tokens and fails the queue once', function() {
+            this.api.records('read', 'Accounts', null, null, this.cb);
+            this.xhr.requests[0].respond(401, json, invalidGrant);
+            this.xhr.requests[1].respond(500, json, JSON.stringify({error: 'fatal_error'}));
+
+            sinon.assert.notCalled(this.cutSpy);
+            sinon.assert.calledOnce(this.cb.error);
+            sinon.assert.calledWith(this.cb.error, sinon.match({status: 500}));
+            sinon.assert.calledOnce(this.cb.complete);
+            this.clock.tick(60000);
+            expect(this.xhr.requests.length).toBe(2);
+        });
+
+        it('R6: gives up after the 300 s budget and delivers the 503 once', function() {
+            this.api.records('read', 'Accounts', null, null, this.cb);
+            this.xhr.requests[0].respond(401, json, invalidGrant);
+
+            for (let i = 0; i < 20; i++) {
+                let pending = _.find(tokenRequests(this.xhr), function(r) {
+                    return r.readyState !== 4;
+                });
+                if (!pending) {
+                    break;
+                }
+                pending.respond(503, headers({'Retry-After': '60'}), qrrBody);
+                this.clock.tick(60000);
+            }
+
+            // attempts at 0, 60, 120, 180, 240 and 300 s; a 7th would end past the budget
+            expect(tokenRequests(this.xhr).length).toBe(6);
+            sinon.assert.calledOnce(this.cb.error);
+            sinon.assert.calledWith(this.cb.error, sinon.match({status: 503, code: 'qrr_in_progress'}));
+            sinon.assert.calledOnce(this.cb.complete);
+            sinon.assert.notCalled(this.cb.success);
+            sinon.assert.notCalled(this.cutSpy);
+        });
+
+        it('R7: clamps Retry-After to 60 s', function() {
+            this.api.login(null, {refresh: true}, this.cb);
+            this.xhr.requests[0].respond(503, headers({'Retry-After': '3600'}), qrrBody);
+
+            this.clock.tick(59999);
+            expect(this.xhr.requests.length).toBe(1);
+            this.clock.tick(1);
+            expect(this.xhr.requests.length).toBe(2);
+        });
+
+        it('R11: a failed password login clears the stored tokens even on a 503', function() {
+            this.api.login({username: 'u', password: 'p'}, null, this.cb);
+            this.xhr.requests[0].respond(503, json, qrrBody);
+
+            sinon.assert.called(this.cutSpy);
+            sinon.assert.calledOnce(this.cb.error);
+        });
+
+        it('R12: a refresh refused with 403 clears the tokens and does not retry', function() {
+            this.api.login(null, {refresh: true}, this.cb);
+            this.xhr.requests[0].respond(403, json, JSON.stringify({error: 'not_authorized'}));
+
+            sinon.assert.called(this.cutSpy);
+            sinon.assert.calledOnce(this.cb.error);
+            this.clock.tick(60000);
+            expect(this.xhr.requests.length).toBe(1);
+        });
+
+        it('R13: logout cancels a pending refresh retry, revokes the tokens and completes', function() {
+            let logoutDone = sinon.spy();
+            this.api.records('read', 'Accounts', null, null, this.cb);
+            this.xhr.requests[0].respond(401, json, invalidGrant);
+            this.xhr.requests[1].respond(503, headers({'Retry-After': '10'}), qrrBody);
+
+            this.api.logout({complete: logoutDone});
+            sinon.assert.calledOnce(this.cb.error);
+            sinon.assert.calledWith(this.cb.error, sinon.match({status: 0, textStatus: 'abort'}));
+            // Storage is cleared once the logout is sent (L1); the logout
+            // itself still carries the refresh token.
+            sinon.assert.calledWith(this.cutSpy, 'AuthRefreshToken');
+            expect(JSON.parse(_.last(this.xhr.requests).requestBody).refresh_token).toBe('qwe');
+            sinon.assert.calledOnce(this.cb.complete);
+
+            let logoutRequest = _.last(this.xhr.requests);
+            expect(logoutRequest.url).toContain('/oauth2/logout');
+            logoutRequest.respond(200, json, '{}');
+            sinon.assert.calledOnce(logoutDone);
+
+            this.clock.tick(60000);
+            expect(tokenRequests(this.xhr).length).toBe(1);
+        });
+
+        it('R14: a retry whose stored refresh token changed ends as a cancel, sending nothing', function() {
+            let stored = 'qwe';
+            this.storage.get.withArgs('AuthRefreshToken').callsFake(function() {
+                return stored;
+            });
+            let api = Api.createInstance({serverUrl: '/rest/v10', keyValueStore: this.storage});
+            api.login(null, {refresh: true}, this.cb);
+            this.xhr.requests[0].respond(503, headers({'Retry-After': '1'}), qrrBody);
+
+            // A rotation and another user's sign-in look the same: the
+            // queue may no longer be this session's.
+            stored = 'rotated';
+            this.clock.tick(1000);
+            expect(this.xhr.requests.length).toBe(1);
+            sinon.assert.calledWith(this.cb.error, sinon.match({textStatus: 'abort'}));
+        });
+
+        it('R15: a logout while a retry is in flight aborts it; no tokens are written', function() {
+            this.api.records('read', 'Accounts', null, null, this.cb);
+            this.xhr.requests[0].respond(401, json, invalidGrant);
+            this.xhr.requests[1].respond(503, headers({'Retry-After': '1'}), qrrBody);
+            this.clock.tick(1000);
+            let inFlight = tokenRequests(this.xhr)[1];
+
+            this.api.logout({});
+            sinon.assert.calledWith(this.cb.error, sinon.match({textStatus: 'abort'}));
+            sinon.assert.calledOnce(this.cb.complete);
+
+            // aborted, so it can never deliver tokens
+            expect(inFlight.aborted).toBe(true);
+            sinon.assert.neverCalledWith(this.storage.set, 'AuthAccessToken', '55000555');
+            sinon.assert.calledOnce(this.cb.error);
+            sinon.assert.calledOnce(this.cb.complete);
+            sinon.assert.notCalled(this.cb.success);
+        });
+
+        it('R16: another auth request failing during the wait keeps requests queued', function() {
+            this.api.records('read', 'Accounts', null, null, this.cb);
+            this.xhr.requests[0].respond(401, json, invalidGrant);
+            this.xhr.requests[1].respond(503, headers({'Retry-After': '10'}), qrrBody);
+
+            this.api.call('create', '/rest/v10/oauth2/sudo/admin', {}, {});
+            _.last(this.xhr.requests).respond(500, json, JSON.stringify({error: 'fatal_error'}));
+
+            this.api.records('read', 'Bugs', null, null, this.cb);
+            _.last(this.xhr.requests).respond(401, json, invalidGrant);
+            expect(tokenRequests(this.xhr).length).toBe(1);
+        });
+
+        it('R20: a retry that finds no stored token ends the refresh; later requests go out', function() {
+            let stored = 'qwe';
+            this.storage.get.withArgs('AuthRefreshToken').callsFake(function() {
+                return stored;
+            });
+            let api = Api.createInstance({serverUrl: '/rest/v10', keyValueStore: this.storage});
+            api.setRefreshTokenSuccessCallback(function(c) {
+                c();
+            });
+            api.records('read', 'Accounts', null, null, this.cb);
+            this.xhr.requests[0].respond(401, json, invalidGrant);
+            this.xhr.requests[1].respond(503, headers({'Retry-After': '1'}), qrrBody);
+
+            stored = null;
+            this.clock.tick(1000);
+            sinon.assert.calledOnce(this.cb.error);
+            sinon.assert.calledWith(this.cb.error, sinon.match({status: 401, code: 'invalid_grant'}));
+            sinon.assert.calledOnce(this.cb.complete);
+
+            let count = this.xhr.requests.length;
+            api.records('read', 'Bugs', null, null, {});
+            expect(this.xhr.requests.length).toBe(count + 1);
+
+            api.resetAuth();
+            sinon.assert.calledOnce(this.cb.error);
+            sinon.assert.calledOnce(this.cb.complete);
+        });
+
+        it('R21: a refresh refused with 403 reports the original 401 to queued requests', function() {
+            this.api.records('read', 'Accounts', null, null, this.cb);
+            this.xhr.requests[0].respond(401, json, invalidGrant);
+            this.xhr.requests[1].respond(403, json, JSON.stringify({error: 'not_authorized'}));
+
+            sinon.assert.calledOnce(this.cb.error);
+            sinon.assert.calledWith(this.cb.error, sinon.match({status: 401, code: 'invalid_grant'}));
+        });
+
+        it('R22: cancelling a retry aborts the attempt in flight', function() {
+            this.api.records('read', 'Accounts', null, null, this.cb);
+            this.xhr.requests[0].respond(401, json, invalidGrant);
+            this.xhr.requests[1].respond(503, headers({'Retry-After': '1'}), qrrBody);
+            this.clock.tick(1000);
+            let inFlight = tokenRequests(this.xhr)[1];
+
+            this.api.resetAuth();
+            expect(inFlight.aborted).toBe(true);
+            sinon.assert.calledOnce(this.cb.error);
+            sinon.assert.calledWith(this.cb.error, sinon.match({textStatus: 'abort'}));
+        });
+
+        it('R23: a retry of an explicit refresh_token gives up once storage is cleared', function() {
+            let stored = 'qwe';
+            this.storage.get.withArgs('AuthRefreshToken').callsFake(function() {
+                return stored;
+            });
+            let api = Api.createInstance({serverUrl: '/rest/v10', keyValueStore: this.storage});
+            api.login(null, {refresh: true, refresh_token: 'explicit'}, this.cb);
+            this.xhr.requests[0].respond(503, headers({'Retry-After': '1'}), qrrBody);
+
+            stored = null;
+            this.clock.tick(1000);
+            expect(this.xhr.requests.length).toBe(1);
+            sinon.assert.calledOnce(this.cb.error);
+        });
+
+        it('R24: queued requests get the refresh failure on their own request', function() {
+            this.api.records('read', 'Accounts', null, null, this.cb);
+            this.xhr.requests[0].respond(401, json, invalidGrant);
+            this.xhr.requests[1].respond(500, json, JSON.stringify({error: 'fatal_error'}));
+
+            let reported = this.cb.error.getCall(0).args[0];
+            expect(reported.status).toBe(500);
+            expect(reported.code).toBe('fatal_error');
+            expect(reported instanceof Api.HttpError).toBe(true);
+            expect(reported.request.params.url).toBe('/rest/v10/Accounts');
+            expect(reported.request.xhr.status).toBe(500);
+        });
+
+        it('R25: a malformed Retry-After is no hint', function() {
+            this.api.login(null, {refresh: true}, this.cb);
+            this.xhr.requests[0].respond(503, headers({'Retry-After': '1.5'}), JSON.stringify({error: 'maintenance'}));
+
+            sinon.assert.calledOnce(this.cb.error);
+            this.clock.tick(60000);
+            expect(this.xhr.requests.length).toBe(1);
+        });
+
+        it('R28: jitter still spreads retries at the 60 s cap', function() {
+            Math.random.returns(1);
+            let api = Api.createInstance({serverUrl: '/rest/v10', keyValueStore: this.storage});
+            api.login(null, {refresh: true}, this.cb);
+            this.xhr.requests[0].respond(503, headers({'Retry-After': '120'}), qrrBody);
+
+            this.clock.tick(45000);
+            expect(this.xhr.requests.length).toBe(2);
+        });
+
+        it('R30: a request finishing during the wait still gets its complete callback', function() {
+            this.api.records('read', 'Accounts', null, null, this.cb);
+            this.xhr.requests[0].respond(401, json, invalidGrant);
+            this.xhr.requests[1].respond(503, headers({'Retry-After': '10'}), qrrBody);
+
+            let other = {complete: sinon.spy()};
+            this.api.call('read', '/rest/v10/ping', null, other);
+            _.last(this.xhr.requests).respond(200, json, '"pong"');
+            sinon.assert.calledOnce(other.complete);
+        });
+
+        it('R31: Retry-After equal to the cap is not retried early', function() {
+            Math.random.returns(1);
+            this.api.login(null, {refresh: true}, this.cb);
+            this.xhr.requests[0].respond(503, headers({'Retry-After': '60'}), qrrBody);
+
+            this.clock.tick(89999);
+            expect(this.xhr.requests.length).toBe(1);
+            this.clock.tick(1);
+            expect(this.xhr.requests.length).toBe(2);
+        });
+
+        it('R32: a refresh attempt aborted from outside ends the refresh', function() {
+            this.api.records('read', 'Accounts', null, null, this.cb);
+            this.xhr.requests[0].respond(401, json, invalidGrant);
+            this.xhr.requests[1].respond(503, headers({'Retry-After': '1'}), qrrBody);
+            this.clock.tick(1000);
+
+            let api = this.api;
+            let uid = _.find(_.range(0, 200), function(id) {
+                let r = api.getRequest(id);
+                return r && /oauth2\/token/.test(r.params.url);
+            });
+            expect(uid).toBeDefined();
+            api.abortRequest(uid);
+
+            expect(this.api.needQueue('/rest/v10/Bugs')).toBe(false);
+            sinon.assert.calledOnce(this.cb.complete);
+            sinon.assert.calledWith(this.cb.error, sinon.match({textStatus: 'abort'}));
+        });
+
+        describe('lead review r3 and gate 2026-11-30', function() {
+            let waitingFollower = function(test) {
+                window.crosstab = fakeCrosstab(false);
+                let api = Api.createInstance({serverUrl: '/rest/v10', keyValueStore: test.storage});
+                api.setRefreshTokenSuccessCallback(function(c) {
+                    c();
+                });
+                api.records('read', 'Accounts', null, null, test.cb);
+                test.xhr.requests[0].respond(401, json, invalidGrant);
+                return api;
+            };
+
+            _.each([
+                [400, invalidGrant],
+                [200, JSON.stringify({access_token: 'a2', refresh_token: 'r2'})],
+            ], function(c) {
+                it('R59: a refresh ended by a sign-out elsewhere (answered ' + c[0] + ') completes once', function() {
+                    let cbs = {success: sinon.spy(), error: sinon.spy(), complete: sinon.spy()};
+                    this.storage.get.withArgs('AuthRefreshToken').returns('admin');
+                    this.api.login(null, {refresh: true, refresh_token: 'admin'}, cbs);
+                    this.storage.get.withArgs('AuthRefreshToken').returns(null);
+                    tokenRequests(this.xhr)[0].respond(c[0], json, c[1]);
+                    sinon.assert.calledOnce(cbs.error);
+                    sinon.assert.calledOnce(cbs.complete);
+                });
+            });
+
+            it('R60: a follower whose queued error handler resets auth gets one error, not a second abort', function() {
+                let api;
+                let self = this;
+                this.cb.error = sinon.spy(function() {
+                    api.resetAuth();
+                });
+                api = waitingFollower(this);
+                window.crosstab.emit('auth:refresh:complete', 'error');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                sinon.assert.calledOnce(self.cb.error);
+                sinon.assert.calledOnce(self.cb.complete);
+            });
+
+            it('R64: a refresh whose error callback throws still completes', function() {
+                let cbs = {success: sinon.spy(), complete: sinon.spy(), error: sinon.spy(function() {
+                    throw new Error('app handler');
+                })};
+                this.storage.get.withArgs('AuthRefreshToken').returns('admin');
+                this.api.login(null, {refresh: true, refresh_token: 'admin'}, cbs);
+                this.storage.get.withArgs('AuthRefreshToken').returns(null);
+                try {
+                    tokenRequests(this.xhr)[0].respond(400, json, invalidGrant);
+                } catch (e) {}
+                sinon.assert.calledOnce(cbs.error);
+                sinon.assert.calledOnce(cbs.complete);
+            });
+
+            it('G1: a follower queue failed while its own refresh runs does not leave the tab refreshing', function() {
+                let api = waitingFollower(this);
+                api.login(null, {refresh: true, refresh_token: 'admin'}, {});
+                window.crosstab.emit('auth:refresh:complete', 'error');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                _.last(tokenRequests(this.xhr)).respond(200, json,
+                    JSON.stringify({access_token: 'a2', refresh_token: 'r2', download_token: 'd2'}));
+                expect(api.needQueue('/rest/v10/Bugs')).toBe(false);
+            });
+
+            it('G3: logout revokes even when a pending refresh\'s error handler throws', function() {
+                this.storage.get.withArgs('AuthRefreshToken').returns('admin');
+                this.api.login(null, {refresh: true}, {error: function() {
+                    throw new Error('app handler');
+                }});
+                tokenRequests(this.xhr)[0].respond(503, headers({'Retry-After': '10'}), qrrBody);
+                let before = this.xhr.requests.length;
+                let api = this.api;
+                expect(function() {
+                    api.logout({});
+                }).not.toThrow();
+                expect(_.some(this.xhr.requests.slice(before), function(r) {
+                    return /oauth2\/logout/.test(r.url);
+                })).toBe(true);
+            });
+
+            it('G4: a late stale refresh success does not abort a newer refresh\'s queue', function() {
+                window.crosstab = fakeCrosstab(true);
+                window.crosstab.supported = false;
+                let tokens = {AuthAccessToken: 'a1', AuthRefreshToken: 'r1'};
+                this.storage.set = sinon.spy(function(k, v) {
+                    tokens[k] = v;
+                });
+                this.storage.get = sinon.spy(function(k) {
+                    return tokens[k];
+                });
+                let api = Api.createInstance({serverUrl: '/rest/v10', keyValueStore: this.storage});
+                let later = [];
+                api.setRefreshTokenSuccessCallback(function(c) {
+                    later.push(c);
+                });
+                api.records('read', 'Accounts', null, null, {});
+                _.last(this.xhr.requests).respond(401, json, invalidGrant);
+                _.last(tokenRequests(this.xhr)).respond(200, json,
+                    JSON.stringify({access_token: 'a2', refresh_token: 'r2', download_token: 'd2'}));
+                // A's app callback is still pending; another request 401s.
+                let cbB = {success: sinon.spy(), error: sinon.spy(), complete: sinon.spy()};
+                api.records('read', 'Bugs', null, null, cbB);
+                _.last(this.xhr.requests).respond(401, json, invalidGrant);
+                _.last(tokenRequests(this.xhr)).respond(200, json,
+                    JSON.stringify({access_token: 'a3', refresh_token: 'r3', download_token: 'd3'}));
+                expect(later.length).toBe(2);
+                later[0]();
+                later[1]();
+                sinon.assert.notCalled(cbB.error);
+                expect(_.filter(this.xhr.requests, function(r) {
+                    return r.url === '/rest/v10/Bugs';
+                }).length).toBe(2);
+            });
+
+            it('R65: a follower whose queued error handler throws on logout still cancels its own refresh', function() {
+                this.cb.error = sinon.spy(function() {
+                    throw new Error('app handler');
+                });
+                let api = waitingFollower(this);
+                api.login(null, {refresh: true, refresh_token: 'admin'}, {});
+                let own = tokenRequests(this.xhr)[0];
+                try {
+                    api.logout({});
+                } catch (e) {}
+                expect(own.aborted).toBe(true);
+            });
+
+            it('R66: a follower logout still revokes and finishes when a queued error handler throws', function() {
+                this.cb.error = sinon.spy(function() {
+                    throw new Error('app handler');
+                });
+                let api = waitingFollower(this);
+                let before = this.xhr.requests.length;
+                expect(function() {
+                    api.logout({});
+                }).not.toThrow();
+                expect(_.some(this.xhr.requests.slice(before), function(r) {
+                    return /oauth2\/logout/.test(r.url);
+                })).toBe(true);
+            });
+
+            _.each([
+                [400, invalidGrant],
+                [200, JSON.stringify({access_token: 'a2', refresh_token: 'r2'})],
+            ], function(c) {
+                it('R56: a sign-out in another tab during an attempt answered ' + c[0] +
+                    ' ends as 401 invalid_grant', function() {
+                    this.api.records('read', 'Accounts', null, null, this.cb);
+                    this.xhr.requests[0].respond(401, json, invalidGrant);
+                    this.storage.get.withArgs('AuthRefreshToken').returns(null);
+                    tokenRequests(this.xhr)[0].respond(c[0], json, c[1]);
+                    sinon.assert.calledOnce(this.cb.error);
+                    sinon.assert.calledWith(this.cb.error, sinon.match({status: 401, code: 'invalid_grant'}));
+                    sinon.assert.calledOnce(this.cb.complete);
+                    sinon.assert.neverCalledWith(this.storage.set, 'AuthRefreshToken', 'r2');
+                });
+            });
+
+            it('R47: a refused refresh after another tab replaced the token cancels, keeping that token', function() {
+                this.api.records('read', 'Accounts', null, null, this.cb);
+                this.xhr.requests[0].respond(401, json, invalidGrant);
+                this.storage.get.withArgs('AuthRefreshToken').returns('NEW');
+                tokenRequests(this.xhr)[0].respond(400, json, invalidGrant);
+                sinon.assert.notCalled(this.cutSpy);
+                sinon.assert.calledOnce(this.cb.error);
+                sinon.assert.calledWith(this.cb.error, sinon.match({textStatus: 'abort'}));
+                sinon.assert.calledOnce(this.cb.complete);
+            });
+
+            it('R50: jitter still spreads a Retry-After at or just under the cap, never earlier than it', function() {
+                let err = function(s) {
+                    return {request: {xhr: {getResponseHeader: function() {
+                        return s;
+                    }}}};
+                };
+                Math.random.returns(1);
+                expect(this.api.refreshRetryDelay(err('60'))).toBe(90000);
+                expect(this.api.refreshRetryDelay(err('50'))).toBe(75000);
+                Math.random.returns(0);
+                expect(this.api.refreshRetryDelay(err('60'))).toBe(60000);
+                expect(this.api.refreshRetryDelay(err('50'))).toBe(50000);
+            });
+
+            it('K5: invalid refreshRetry values keep the defaults; no wait under 1 s', function() {
+                let noHint = {request: {xhr: {getResponseHeader: function() {
+                    return null;
+                }}}};
+                let make = function(cfg) {
+                    return Api.createInstance({serverUrl: '/rest/v10', refreshRetry: cfg});
+                };
+                Math.random.returns(0);
+                expect(make({maxDelay: undefined}).refreshRetryDelay(noHint)).toBe(5000);
+                expect(make({maxDelay: 0}).refreshRetryDelay(noHint)).toBe(5000);
+                expect(make({maxDelay: -5, defaultDelay: 'x'}).refreshRetryDelay(noHint)).toBe(5000);
+                expect(make({defaultDelay: 10}).refreshRetryDelay(noHint)).toBe(1000);
+                Math.random.returns(1);
+                expect(make({jitter: -3}).refreshRetryDelay(noHint)).toBe(7500);
+                expect(make({jitter: 7}).refreshRetryDelay(noHint)).toBe(7500);
+                expect(make({jitter: 0}).refreshRetryDelay(noHint)).toBe(5000);
+                let overCap = {request: {xhr: {getResponseHeader: function() {
+                    return '120';
+                }}}};
+                expect(make({maxDelay: 1000, jitter: 1}).refreshRetryDelay(overCap)).toBe(1000);
+            });
+        });
+
+        describe('cross-tab master outcomes', function() {
+            beforeEach(function() {
+                window.crosstab = fakeCrosstab(true);
+                this.ctApi = Api.createInstance({serverUrl: '/rest/v10', keyValueStore: this.storage});
+                this.ctApi.setRefreshTokenSuccessCallback(function(c) {
+                    c();
+                });
+                this.ctApi.records('read', 'Accounts', null, null, this.cb);
+                this.xhr.requests[0].respond(401, json, invalidGrant);
+            });
+
+            it('R17: the master retries a 429 carrying Retry-After; followers keep waiting', function() {
+                tokenRequests(this.xhr)[0].respond(429, headers({'Retry-After': '2'}), JSON.stringify({error: 'x'}));
+                sinon.assert.notCalled(this.cb.error);
+                this.clock.tick(2000);
+                expect(tokenRequests(this.xhr).length).toBe(2);
+            });
+
+            it('R18: past the budget the master aborts its queue once, keeping tokens (no 401)', function() {
+                for (let i = 0; i < 20; i++) {
+                    let pending = _.find(tokenRequests(this.xhr), function(r) {
+                        return r.readyState !== 4;
+                    });
+                    if (!pending) {
+                        break;
+                    }
+                    pending.respond(503, headers({'Retry-After': '60'}), qrrBody);
+                    this.clock.tick(60000);
+                }
+                expect(tokenRequests(this.xhr).length).toBe(6);
+                sinon.assert.calledOnce(this.cb.error);
+                // Tokens still stored: the queue is aborted, not failed with
+                // the 401 that would make the app reset every tab (K1).
+                sinon.assert.calledWith(this.cb.error, sinon.match({status: 0}));
+                expect(_.pluck(_.filter(window.crosstab.sent, function(m) {
+                    return m[0] === 'auth:refresh:complete';
+                }), 1)).toEqual(['error', 'complete']);
+                sinon.assert.calledOnce(this.cb.complete);
+                sinon.assert.notCalled(this.cutSpy);
+            });
+
+            it('L1: a sign-out in the master during a retry reaches the queue as the 401', function() {
+                let cut = this.cutSpy;
+                this.storage.get.withArgs('AuthRefreshToken').callsFake(function() {
+                    return cut.called ? undefined : 'qwe';
+                });
+                tokenRequests(this.xhr)[0].respond(503, headers({'Retry-After': '10'}), qrrBody);
+                this.ctApi.logout({});
+                sinon.assert.calledOnce(this.cb.error);
+                sinon.assert.calledWith(this.cb.error, sinon.match({status: 401}));
+                // The logout still carries the tokens, so the server revokes them.
+                let logoutReq = _.find(this.xhr.requests, function(r) {
+                    return r.url.indexOf('oauth2/logout') !== -1;
+                });
+                expect(logoutReq.requestHeaders['OAuth-Token']).toBe('xyz');
+            });
+
+            it('R19: the master getting invalid_grant signs followers out without retry', function() {
+                let cut = this.cutSpy;
+                this.storage.get.withArgs('AuthRefreshToken').callsFake(function() {
+                    return cut.called ? undefined : 'qwe';
+                });
+                tokenRequests(this.xhr)[0].respond(400, json, invalidGrant);
+                sinon.assert.called(this.cutSpy);
+                sinon.assert.calledOnce(this.cb.error);
+                sinon.assert.calledWith(this.cb.error, sinon.match({code: 'invalid_grant'}));
+                this.clock.tick(60000);
+                expect(tokenRequests(this.xhr).length).toBe(1);
+            });
+
+        });
+
+        describe('cross-tab unchanged from 9c8fcd8', function() {
+            let tokens = JSON.stringify({access_token: 'a2', refresh_token: 'r2', download_token: 'd2'});
+            let legacySent = function(ct) {
+                return _.pluck(_.filter(ct.sent, function(m) {
+                    return m[0] === 'auth:refresh:complete';
+                }), 1);
+            };
+            let otherSent = function(ct) {
+                return _.filter(ct.sent, function(m) {
+                    return m[0] !== 'auth:refresh:complete';
+                });
+            };
+            let master = function(test) {
+                window.crosstab = fakeCrosstab(true);
+                let api = Api.createInstance({serverUrl: '/rest/v10', keyValueStore: test.storage});
+                window.crosstab.emit('auth:refresh');
+                return api;
+            };
+            let follower = function(test) {
+                window.crosstab = fakeCrosstab(false);
+                let api = Api.createInstance({serverUrl: '/rest/v10', keyValueStore: test.storage});
+                api.setRefreshTokenSuccessCallback(function(c) {
+                    c();
+                });
+                api.records('read', 'Accounts', null, null, test.cb);
+                test.xhr.requests[0].respond(401, json, invalidGrant);
+                return api;
+            };
+
+            it('P1: the master broadcasts success, complete and nothing else on a refresh', function() {
+                master(this);
+                tokenRequests(this.xhr)[0].respond(200, json, tokens);
+                expect(legacySent(window.crosstab)).toEqual(['success', 'complete']);
+                expect(otherSent(window.crosstab)).toEqual([]);
+            });
+
+            it('P2: the master broadcasts error, complete on invalid_grant', function() {
+                master(this);
+                tokenRequests(this.xhr)[0].respond(400, json, invalidGrant);
+                expect(legacySent(window.crosstab)).toEqual(['error', 'complete']);
+                expect(otherSent(window.crosstab)).toEqual([]);
+            });
+
+            it('P3: a follower asks with a bare auth:refresh and adds only the legacy listener', function() {
+                follower(this);
+                expect(window.crosstab.masterSent).toEqual([['auth:refresh', undefined]]);
+                expect(window.crosstab.count('auth:refresh:complete')).toBe(1);
+                expect(window.crosstab.count('auth:refresh:result')).toBe(0);
+                expect(window.crosstab.count('tabPromoted')).toBe(0);
+            });
+
+            it('P4: a follower replays its queue on legacy success, complete', function() {
+                follower(this);
+                window.crosstab.emit('auth:refresh:complete', 'success');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                let replay = _.last(this.xhr.requests);
+                expect(replay.url).toBe('/rest/v10/Accounts');
+                replay.respond(200, json, '{}');
+                sinon.assert.calledOnce(this.cb.success);
+                sinon.assert.calledOnce(this.cb.complete);
+                // Removed once the emit is over, not mid-emit.
+                this.clock.tick(0);
+                expect(window.crosstab.count('auth:refresh:complete')).toBe(0);
+            });
+
+            it('P5: a follower gets its 401 on legacy error, complete once the master cleared the tokens', function() {
+                follower(this);
+                this.storage.get.withArgs('AuthRefreshToken').returns(undefined);
+                window.crosstab.emit('auth:refresh:complete', 'error');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                sinon.assert.calledOnce(this.cb.error);
+                sinon.assert.calledWith(this.cb.error, sinon.match({status: 401}));
+                sinon.assert.calledOnce(this.cb.complete);
+                // Removed once the emit is over, not mid-emit.
+                this.clock.tick(0);
+                expect(window.crosstab.count('auth:refresh:complete')).toBe(0);
+            });
+
+            it('P6: a refused master refresh past the budget leaves the follower not stuck', function() {
+                let api = follower(this);
+                // The master retried for its whole budget, then gave up.
+                this.clock.tick(400000);
+                window.crosstab.emit('auth:refresh:complete', 'error');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                sinon.assert.calledOnce(this.cb.error);
+                sinon.assert.calledOnce(this.cb.complete);
+                // Not stuck: the next 401 asks the master again.
+                api.records('read', 'Bugs', null, null, {});
+                _.last(this.xhr.requests).respond(401, json, invalidGrant);
+                expect(window.crosstab.masterSent.length).toBe(2);
+            });
+
+            it('P7: a master refresh retried after a 503 broadcasts only success, complete', function() {
+                master(this);
+                tokenRequests(this.xhr)[0].respond(503, headers({'Retry-After': '10'}), qrrBody);
+                expect(legacySent(window.crosstab)).toEqual([]);
+                this.clock.tick(20000);
+                _.last(tokenRequests(this.xhr)).respond(200, json, tokens);
+                expect(legacySent(window.crosstab)).toEqual(['success', 'complete']);
+                expect(otherSent(window.crosstab)).toEqual([]);
+            });
+
+            it('P8: a master refresh refused past the budget broadcasts only error, complete', function() {
+                master(this);
+                for (let i = 0; i < 20 && legacySent(window.crosstab).length === 0; i++) {
+                    _.last(tokenRequests(this.xhr)).respond(503, headers({'Retry-After': '60'}), qrrBody);
+                    this.clock.tick(70000);
+                }
+                expect(legacySent(window.crosstab)).toEqual(['error', 'complete']);
+                expect(otherSent(window.crosstab)).toEqual([]);
+            });
+
+            it('P9: a master retry cancelled by sign-out broadcasts only error, complete', function() {
+                let api = master(this);
+                tokenRequests(this.xhr)[0].respond(503, headers({'Retry-After': '10'}), qrrBody);
+                api.logout({});
+                expect(legacySent(window.crosstab)).toEqual(['error', 'complete']);
+                expect(otherSent(window.crosstab)).toEqual([]);
+            });
+
+            it('P10: a follower ignores a status 9c8fcd8 does not know', function() {
+                follower(this);
+                window.crosstab.emit('auth:refresh:complete', 'cancel');
+                sinon.assert.notCalled(this.cb.error);
+                this.storage.get.withArgs('AuthRefreshToken').returns(undefined);
+                window.crosstab.emit('auth:refresh:complete', 'error');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                sinon.assert.calledOnce(this.cb.error);
+                sinon.assert.calledWith(this.cb.error, sinon.match({status: 401}));
+                sinon.assert.calledOnce(this.cb.complete);
+            });
+
+            it('XR1: a BWC auth failure mid-wait, then the master answers before any cap', function() {
+                let api = follower(this);
+                // Sidecar opens a BWC page: oauth2/bwc/login with the expired
+                // access token fails and waits in the queue (QA-6c).
+                api.call('create', '/rest/v10/oauth2/bwc/login', {}, {});
+                _.last(this.xhr.requests).respond(401, json, invalidGrant);
+                this.clock.tick(1000);
+                let cb2 = {success: sinon.spy(), error: sinon.spy(), complete: sinon.spy()};
+                api.records('read', 'Bugs', null, null, cb2);
+                _.last(this.xhr.requests).respond(401, json, invalidGrant);
+                let before = this.xhr.requests.length;
+                // The master's run 1 (it ignored the second ask) succeeds.
+                window.crosstab.emit('auth:refresh:complete', 'success');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                let replays = _.pluck(this.xhr.requests.slice(before), 'url');
+                expect(replays).toEqual(['/rest/v10/Accounts', '/rest/v10/oauth2/bwc/login', '/rest/v10/Bugs']);
+                expect(api.refreshingToken('/rest/v10/oauth2/token')).toBe(false);
+                // A later 401 must still start a refresh.
+                api.records('read', 'Cases', null, null, {});
+                _.last(this.xhr.requests).respond(401, json, invalidGrant);
+                expect(window.crosstab.masterSent.length).toBe(2);
+            });
+
+            it('XR2: an earlier run\'s complete does not settle a wait started after its success', function() {
+                let api = follower(this);
+                let cb2 = {success: sinon.spy(), error: sinon.spy(), complete: sinon.spy()};
+                api.records('read', 'Bugs', null, null, cb2);
+                let bugs = _.last(this.xhr.requests);
+                window.crosstab.emit('auth:refresh:complete', 'success');
+                // Bugs was sent with the old token before the answer came.
+                bugs.respond(401, json, invalidGrant);
+                expect(window.crosstab.masterSent.length).toBe(2);
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                sinon.assert.notCalled(cb2.complete);
+                window.crosstab.emit('auth:refresh:complete', 'success');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                expect(_.last(this.xhr.requests).url).toContain('Bugs');
+                expect(_.last(this.xhr.requests).readyState).not.toBe(4);
+                expect(api.refreshingToken('/rest/v10/oauth2/token')).toBe(false);
+            });
+
+            it('K1: a legacy error with the tokens still stored aborts the queue, no 401', function() {
+                follower(this);
+                // The master kept the tokens (refused past the budget, or
+                // cancelled after a rotation): storage still holds one.
+                window.crosstab.emit('auth:refresh:complete', 'error');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                sinon.assert.calledOnce(this.cb.error);
+                sinon.assert.calledWith(this.cb.error, sinon.match({status: 0}));
+                sinon.assert.calledOnce(this.cb.complete);
+                sinon.assert.notCalled(this.cutSpy);
+            });
+
+            it('K2: a legacy error after the master cleared the tokens is the 401 (control)', function() {
+                follower(this);
+                this.storage.get.withArgs('AuthRefreshToken').returns(undefined);
+                window.crosstab.emit('auth:refresh:complete', 'error');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                sinon.assert.calledOnce(this.cb.error);
+                sinon.assert.calledWith(this.cb.error, sinon.match({status: 401}));
+                sinon.assert.calledOnce(this.cb.complete);
+            });
+
+            it('K3: a follower whose master never answers asks once more, then settles', function() {
+                let api = follower(this);
+                this.clock.tick(300000 + 2 * 60000);
+                // Tokens still stored: ask again (QA-6d) instead of aborting.
+                sinon.assert.notCalled(this.cb.error);
+                expect(window.crosstab.masterSent.length).toBe(2);
+                this.clock.tick(300000 + 2 * 60000);
+                sinon.assert.calledOnce(this.cb.error);
+                sinon.assert.calledWith(this.cb.error, sinon.match({status: 0}));
+                sinon.assert.calledOnce(this.cb.complete);
+                expect(window.crosstab.count('auth:refresh:complete')).toBe(0);
+                // Not stuck: the next 401 asks again.
+                api.records('read', 'Bugs', null, null, {});
+                _.last(this.xhr.requests).respond(401, json, invalidGrant);
+                expect(window.crosstab.masterSent.length).toBe(3);
+            });
+
+            it('K3b: the second ask answered settles the queue with the new token', function() {
+                follower(this);
+                this.clock.tick(300000 + 2 * 60000);
+                let before = this.xhr.requests.length;
+                window.crosstab.emit('auth:refresh:complete', 'success');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                sinon.assert.notCalled(this.cb.error);
+                expect(_.pluck(this.xhr.requests.slice(before), 'url')).toEqual(['/rest/v10/Accounts']);
+                _.last(this.xhr.requests).respond(200, json, '{}');
+                sinon.assert.calledOnce(this.cb.success);
+                this.clock.tick(300000 + 2 * 60000);
+                sinon.assert.notCalled(this.cb.error);
+                expect(window.crosstab.masterSent.length).toBe(2);
+            });
+
+            it('K3c: with the tokens gone the cap does not ask again', function() {
+                follower(this);
+                this.storage.get.withArgs('AuthRefreshToken').returns(undefined);
+                this.clock.tick(300000 + 2 * 60000);
+                expect(window.crosstab.masterSent.length).toBe(1);
+                sinon.assert.calledOnce(this.cb.error);
+            });
+
+            it('K4: a follower promoted to master while it waits asks itself to refresh', function() {
+                follower(this);
+                expect(window.crosstab.count('becomeMaster')).toBe(1);
+                window.crosstab.emit('becomeMaster');
+                expect(window.crosstab.masterSent.length).toBe(2);
+                window.crosstab.emit('auth:refresh:complete', 'success');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                expect(window.crosstab.count('becomeMaster')).toBe(0);
+                window.crosstab.emit('becomeMaster');
+                expect(window.crosstab.masterSent.length).toBe(2);
+            });
+
+            it('K4b: the promoted tab sends the refresh itself and replays its queue (QA-6d)', function() {
+                let ct = window.crosstab = fakeCrosstab(false);
+                let api = Api.createInstance({serverUrl: '/rest/v10', keyValueStore: this.storage});
+                api.setRefreshTokenSuccessCallback(function(c) {
+                    c();
+                });
+                api.records('read', 'Accounts', null, null, this.cb);
+                this.xhr.requests[0].respond(401, json, invalidGrant);
+                expect(tokenRequests(this.xhr).length).toBe(0);
+                // Now master: broadcastMaster reaches this tab's own listener.
+                ct.broadcastMaster = function(e, d) {
+                    ct.masterSent.push([e, d]);
+                    ct.emit(e, d);
+                };
+                ct.emit('becomeMaster');
+                expect(tokenRequests(this.xhr).length).toBe(1);
+                _.last(tokenRequests(this.xhr)).respond(200, json, tokens);
+                let replay = _.last(this.xhr.requests);
+                expect(replay.url).toBe('/rest/v10/Accounts');
+                replay.respond(200, json, '{}');
+                sinon.assert.calledOnce(this.cb.success);
+                sinon.assert.notCalled(this.cb.error);
+                expect(ct.count('becomeMaster')).toBe(0);
+            });
+
+            it('K4c: a promotion after the wait was cancelled asks nothing', function() {
+                let api = follower(this);
+                api.logout({});
+                window.crosstab.emit('becomeMaster');
+                expect(window.crosstab.masterSent.length).toBe(1);
+            });
+
+            it('QA14: a follower finishing impersonation releases its wait at once', function() {
+                let api = follower(this);
+                // finish-impersonation: logout, then the admin's refresh and BWC login.
+                api.logout({});
+                sinon.assert.calledOnce(this.cb.error);
+                sinon.assert.calledWith(this.cb.error, sinon.match({textStatus: 'abort'}));
+                expect(api.refreshingToken('/rest/v10/oauth2/token')).toBe(false);
+                expect(window.crosstab.count('auth:refresh:complete')).toBe(0);
+                api.login(null, {refresh: true, refresh_token: 'admin'}, {});
+                _.last(tokenRequests(this.xhr)).respond(200, json, tokens);
+                let bwc = {success: sinon.spy()};
+                api.call('create', '/rest/v10/oauth2/bwc/login', {}, bwc);
+                expect(_.last(this.xhr.requests).url).toContain('oauth2/bwc/login');
+                _.last(this.xhr.requests).respond(200, json, '{}');
+                sinon.assert.calledOnce(bwc.success);
+                // The master's late answer settles nothing again.
+                window.crosstab.emit('auth:refresh:complete', 'success');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                sinon.assert.calledOnce(this.cb.error);
+                expect(_.filter(this.xhr.requests, function(r) {
+                    return r.url === '/rest/v10/Accounts';
+                }).length).toBe(1);
+            });
+
+            it('XR3: a failed BWC login mid-wait never reaches the default error handler', function() {
+                let api = follower(this);
+                let handler = sinon.spy();
+                api.defaultErrorHandler = handler;
+                api.call('create', '/rest/v10/oauth2/bwc/login', {}, {});
+                _.last(this.xhr.requests).respond(401, json, invalidGrant);
+                sinon.assert.notCalled(handler);
+                expect(api.refreshingToken('/rest/v10/oauth2/token')).toBe(true);
+                expect(api.needQueue('/rest/v10/oauth2/token')).toBe(false);
+                expect(api.needQueue('/rest/v10/oauth2/logout')).toBe(false);
+                expect(api.needQueue('/rest/v10/oauth2/sudo/jim')).toBe(true);
+            });
+
+            it('K4: an answered follower is not settled again at the cap', function() {
+                follower(this);
+                window.crosstab.emit('auth:refresh:complete', 'success');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                _.last(this.xhr.requests).respond(200, json, '{}');
+                this.clock.tick(300000 + 2 * 60000);
+                sinon.assert.notCalled(this.cb.error);
+            });
+
+            it('L2: a stale cap timer leaves a later refresh in the same tab alone', function() {
+                let api = follower(this);
+                // Refresh 1's flag is cleared without its answer (as onError
+                // does for a failing sudo/BWC auth request).
+                api.setRefreshingToken(false);
+                this.clock.tick(200000);
+                let cb2 = {success: sinon.spy(), error: sinon.spy(), complete: sinon.spy()};
+                api.records('read', 'Bugs', null, null, cb2);
+                _.last(this.xhr.requests).respond(401, json, invalidGrant);
+                expect(window.crosstab.masterSent.length).toBe(2);
+                // Refresh 1's cap passes; refresh 2 is still waiting.
+                this.clock.tick(300000 + 2 * 60000 - 200000);
+                sinon.assert.notCalled(cb2.error);
+                window.crosstab.emit('auth:refresh:complete', 'success');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                let replay = _.last(this.xhr.requests);
+                expect(replay.url).toContain('Bugs');
+                expect(replay.readyState).not.toBe(4);
+            });
+
+            it('P11: a follower request queued after an ignored cancel settles on the next error', function() {
+                let api = follower(this);
+                // The master closed after 'cancel': no error, complete follow.
+                window.crosstab.emit('auth:refresh:complete', 'cancel');
+                this.clock.tick(0);
+                let cb2 = {success: sinon.spy(), error: sinon.spy(), complete: sinon.spy()};
+                api.records('read', 'Bugs', null, null, cb2);
+                _.last(this.xhr.requests).respond(401, json, invalidGrant);
+                window.crosstab.emit('auth:refresh:complete', 'error');
+                window.crosstab.emit('auth:refresh:complete', 'complete');
+                sinon.assert.calledOnce(cb2.error);
+                sinon.assert.calledOnce(cb2.complete);
+            });
+        });
+
+        describe('single-tab session binding', function() {
+            let tokens = JSON.stringify({access_token: 'a2', refresh_token: 'r2', download_token: 'd2'});
+            let replaysOf = function(xhr, url) {
+                return _.filter(xhr.requests, function(r) {
+                    return r.url === url;
+                });
+            };
+
+            it('CC1b: a dropped deferred replay settles its own requests once; a newer one replays its own',
+                function() {
+                    let replays = [];
+                    this.api.setRefreshTokenSuccessCallback(function(c) {
+                        replays.push(c);
+                    });
+                    this.api.records('read', 'Accounts', null, null, this.cb);
+                    this.xhr.requests[0].respond(401, json, invalidGrant);
+                    tokenRequests(this.xhr)[0].respond(200, json, tokens);
+                    let bugs = {success: sinon.spy(), error: sinon.spy(), complete: sinon.spy()};
+                    this.api.records('read', 'Bugs', null, null, bugs);
+                    _.last(this.xhr.requests).respond(401, json, invalidGrant);
+                    _.last(tokenRequests(this.xhr)).respond(200, json, tokens);
+                    // The newer refresh replays first and drains the queue.
+                    replays[1]();
+                    _.each(replaysOf(this.xhr, '/rest/v10/Accounts').concat(replaysOf(this.xhr, '/rest/v10/Bugs')),
+                        function(r) {
+                            if (r.readyState !== 4) {
+                                r.respond(200, json, '{}');
+                            }
+                        });
+                    // A sign-in happens; the older replay callback runs late.
+                    this.storage.get.withArgs('AuthAccessToken').returns('b-token');
+                    replays[0]();
+                    // Accounts belongs to the older refresh: dropped as aborted, once.
+                    sinon.assert.calledOnce(this.cb.error);
+                    sinon.assert.calledWith(this.cb.error, sinon.match({textStatus: 'abort'}));
+                    sinon.assert.calledOnce(this.cb.complete);
+                    sinon.assert.notCalled(bugs.error);
+                    sinon.assert.calledOnce(bugs.complete);
+                });
+
+            it('EL1: a refresh diverted to external login keeps the queue until the popup posts tokens', function() {
+                delete window.crosstab;
+                // Earlier external-login tests leave their popup listeners.
+                $(window).off('message');
+                this.api.setExternalLogin(true);
+                this.api.setRefreshTokenSuccessCallback(function(c) {
+                    c();
+                });
+                this.api.records('read', 'Accounts', null, null, this.cb);
+                this.xhr.requests[0].respond(401, json, invalidGrant);
+                tokenRequests(this.xhr)[0].respond(401, json,
+                    JSON.stringify({error: 'need_login', url: 'http://idp', platform: ''}));
+                sinon.assert.notCalled(this.cb.complete);
+                $(window).trigger($.Event('message', {originalEvent: {
+                    origin: window.location.origin,
+                    data: JSON.stringify({external_login: true, access_token: 'a2', refresh_token: 'r2'}),
+                }}));
+                let replays = replaysOf(this.xhr, '/rest/v10/Accounts');
+                expect(replays.length).toBe(2);
+                replays[1].respond(200, json, '{}');
+                sinon.assert.calledOnce(this.cb.success);
+                sinon.assert.calledOnce(this.cb.complete);
+            });
+
+            it('J1: a sign-in diverted to external login does not complete before the popup answers', function() {
+                delete window.crosstab;
+                $(window).off('message');
+                this.api.setExternalLogin(true);
+                this.api.login({username: 'u', password: 'p'}, null, this.cb);
+                this.xhr.requests[0].respond(401, json,
+                    JSON.stringify({error: 'need_login', url: 'http://idp', platform: ''}));
+                sinon.assert.notCalled(this.cb.complete);
+                $(window).off('message');
+            });
+
+            it('J2: a retry attempt that throws ends the refresh instead of hanging the tab', function() {
+                this.api.records('read', 'Accounts', null, null, this.cb);
+                this.xhr.requests[0].respond(401, json, invalidGrant);
+                tokenRequests(this.xhr)[0].respond(503, headers({'Retry-After': '10'}), qrrBody);
+                let ajax = sinon.stub($, 'ajax').throws(new Error('beforeSend'));
+                try {
+                    this.clock.tick(20000);
+                } catch (e) {
+                } finally {
+                    ajax.restore();
+                }
+                try {
+                    this.clock.tick(0);
+                } catch (e) {}
+                sinon.assert.calledOnce(this.cb.error);
+                sinon.assert.calledOnce(this.cb.complete);
+                expect(this.api.needQueue('/rest/v10/Bugs')).toBe(false);
+            });
+
+            it('T9s: a refresh success is not written when the stored refresh token changed mid-attempt', function() {
+                this.api.records('read', 'Accounts', null, null, this.cb);
+                this.xhr.requests[0].respond(401, json, invalidGrant);
+                this.storage.get.withArgs('AuthRefreshToken').returns('user-b');
+                tokenRequests(this.xhr)[0].respond(200, json, tokens);
+                sinon.assert.neverCalledWith(this.storage.set, 'AuthAccessToken', 'a2');
+                sinon.assert.calledWith(this.cb.error, sinon.match({textStatus: 'abort'}));
+                expect(replaysOf(this.xhr, '/rest/v10/Accounts').length).toBe(1);
+            });
+
+            it('R40s: a queued request gets the refusal on its own request, with xhr, headers and message', function() {
+                this.api.records('read', 'Accounts', null, null, this.cb);
+                this.xhr.requests[0].respond(401, json, invalidGrant);
+                tokenRequests(this.xhr)[0].respond(500, headers({'Retry-After': '7'}),
+                    JSON.stringify({error: 'fatal_error', error_message: 'boom'}));
+                let err = this.cb.error.getCall(0).args[0];
+                expect(err.status).toBe(500);
+                expect(err.code).toBe('fatal_error');
+                expect(err.message).toBe('boom');
+                expect(err.request.params.url).toBe('/rest/v10/Accounts');
+                expect(err.request.xhr.getResponseHeader('Retry-After')).toBe('7');
+                sinon.assert.notCalled(this.cutSpy);
+            });
+
+            it('DD1: login({refresh}) with the same token joins the refresh in flight', function() {
+                let first = {success: sinon.spy()};
+                let second = {success: sinon.spy()};
+                this.api.login(null, {refresh: true}, first);
+                this.api.login(null, {refresh: true}, second);
+                expect(tokenRequests(this.xhr).length).toBe(1);
+                tokenRequests(this.xhr)[0].respond(200, json, tokens);
+                sinon.assert.calledOnce(first.success);
+                sinon.assert.calledOnce(second.success);
+            });
+            it('G2: a joined caller still settles when the first caller\'s handler throws', function() {
+                let first = {error: sinon.spy(function() {
+                    throw new Error('app handler');
+                }), complete: sinon.spy()};
+                let second = {error: sinon.spy(), complete: sinon.spy()};
+                this.api.login(null, {refresh: true}, first);
+                this.api.login(null, {refresh: true}, second);
+                expect(tokenRequests(this.xhr).length).toBe(1);
+                try {
+                    tokenRequests(this.xhr)[0].respond(400, json, invalidGrant);
+                } catch (e) {}
+                sinon.assert.calledOnce(second.error);
+                sinon.assert.calledOnce(second.complete);
+            });
+
+            it('H1: a queued error handler that throws does not stop the rest of the queue failing', function() {
+                let a = {error: sinon.spy(function() {
+                    throw new Error('app handler');
+                }), complete: sinon.spy()};
+                let b = {error: sinon.spy(), complete: sinon.spy()};
+                this.api.records('read', 'Accounts', null, null, a);
+                this.xhr.requests[0].respond(401, json, invalidGrant);
+                this.api.records('read', 'Bugs', null, null, b);
+                _.last(this.xhr.requests).respond(401, json, invalidGrant);
+                try {
+                    tokenRequests(this.xhr)[0].respond(400, json, invalidGrant);
+                } catch (e) {}
+                try {
+                    this.clock.tick(0);
+                } catch (e) {}
+                sinon.assert.calledOnce(b.error);
+                sinon.assert.calledOnce(a.complete);
+                sinon.assert.calledOnce(b.complete);
+            });
+
+            it('H2: a replay that throws does not leave the rest of the queue unsent', function() {
+                let a = {success: sinon.spy(), error: sinon.spy(), complete: sinon.spy()};
+                let b = {success: sinon.spy(), error: sinon.spy(), complete: sinon.spy()};
+                this.api.records('read', 'Accounts', null, null, a);
+                this.xhr.requests[0].respond(401, json, invalidGrant);
+                this.api.records('read', 'Bugs', null, null, b);
+                _.last(this.xhr.requests).respond(401, json, invalidGrant);
+                let ajax = sinon.stub($, 'ajax');
+                ajax.onFirstCall().throws(new Error('beforeSend'));
+                ajax.callThrough();
+                try {
+                    tokenRequests(this.xhr)[0].respond(200, json, tokens);
+                } finally {
+                    ajax.restore();
+                }
+                try {
+                    this.clock.tick(0);
+                } catch (e) {}
+                expect(_.filter(this.xhr.requests, function(r) {
+                    return r.url === '/rest/v10/Bugs';
+                }).length).toBe(2);
+                sinon.assert.calledOnce(a.error);
+                sinon.assert.calledOnce(a.complete);
+            });
+
+            it('H3: a joined caller without cancel still completes when its error throws on cancel', function() {
+                let first = {};
+                let second = {error: function() {
+                    throw new Error('app handler');
+                }, complete: sinon.spy()};
+                this.api.login(null, {refresh: true}, first);
+                this.api.login(null, {refresh: true}, second);
+                this.api.cancelRefreshRetry();
+                try {
+                    this.clock.tick(0);
+                } catch (e) {}
+                sinon.assert.calledOnce(second.complete);
+            });
+
+            it('S1: a user switch between retry attempts cancels instead of refreshing as the new user', function() {
+                this.api.records('read', 'Accounts', null, null, this.cb);
+                this.xhr.requests[0].respond(401, json, invalidGrant);
+                tokenRequests(this.xhr)[0].respond(503, headers({'Retry-After': '10'}), qrrBody);
+                this.storage.get.withArgs('AuthRefreshToken').returns('user-b');
+                this.clock.tick(20000);
+                expect(tokenRequests(this.xhr).length).toBe(1);
+                sinon.assert.calledWith(this.cb.error, sinon.match({textStatus: 'abort'}));
+            });
+
+            it('S2: a refresh superseding one from another session does not inherit its queue', function() {
+                this.api.records('read', 'Accounts', null, null, this.cb);
+                this.xhr.requests[0].respond(401, json, invalidGrant);
+                this.storage.get.withArgs('AuthRefreshToken').returns('user-b');
+                this.api.login(null, {refresh: true}, {});
+                sinon.assert.calledWith(this.cb.error, sinon.match({textStatus: 'abort'}));
+                _.last(tokenRequests(this.xhr)).respond(200, json, tokens);
+                let replays = _.filter(this.xhr.requests, function(r) {
+                    return r.url === '/rest/v10/Accounts';
+                });
+                expect(replays.length).toBe(1);
+            });
+
+
+            it('S4: a user switch before an async replay callback runs drops the queue', function() {
+                let replay;
+                this.api.setRefreshTokenSuccessCallback(function(c) {
+                    replay = c;
+                });
+                this.api.records('read', 'Accounts', null, null, this.cb);
+                this.xhr.requests[0].respond(401, json, invalidGrant);
+                tokenRequests(this.xhr)[0].respond(200, json, tokens);
+                this.storage.get.withArgs('AuthAccessToken').returns('b-token');
+                replay();
+                let replays = _.filter(this.xhr.requests, function(r) {
+                    return r.url === '/rest/v10/Accounts' && r.requestHeaders['OAuth-Token'] === 'b-token';
+                });
+                expect(replays.length).toBe(0);
+                sinon.assert.calledWith(this.cb.error, sinon.match({textStatus: 'abort'}));
+                sinon.assert.calledOnce(this.cb.complete);
+
+                // The dropped queue is gone: a later refresh replays none of it.
+                let before = this.xhr.requests.length;
+                this.api.records('read', 'Bugs', null, null, {});
+                _.last(this.xhr.requests).respond(401, json, invalidGrant);
+                _.last(tokenRequests(this.xhr)).respond(200, json, tokens);
+                replay();
+                let accounts = _.filter(this.xhr.requests.slice(before), function(r) {
+                    return r.url === '/rest/v10/Accounts';
+                });
+                expect(accounts.length).toBe(0);
+            });
+
+
+            it('Y1: a plain refresh does not join a refresh sent with another session\'s token', function() {
+                delete window.crosstab;
+                let admin = {success: sinon.spy(), error: sinon.spy(), complete: sinon.spy()};
+                this.api.login(null, {refresh: true, refresh_token: 'admin'}, admin);
+                this.api.records('read', 'Accounts', null, null, this.cb);
+                replaysOf(this.xhr, '/rest/v10/Accounts')[0].respond(401, json, invalidGrant);
+                expect(tokenRequests(this.xhr).length).toBe(1);
+                expect(tokenRequests(this.xhr)[0].aborted).toBeFalsy();
+                sinon.assert.calledWith(this.cb.error, sinon.match({textStatus: 'abort'}));
+                tokenRequests(this.xhr)[0].respond(200, json, tokens);
+                sinon.assert.calledOnce(admin.success);
+                expect(replaysOf(this.xhr, '/rest/v10/Accounts').length).toBe(1);
+            });
+
+
+            it('Y2: a refresh diverted to external login ends its chain', function() {
+                delete window.crosstab;
+                this.api.setExternalLogin(true);
+                this.api.records('read', 'Accounts', null, null, this.cb);
+                this.xhr.requests[0].respond(401, json, invalidGrant);
+                tokenRequests(this.xhr)[0].respond(401, json,
+                    JSON.stringify({error: 'need_login', url: 'http://idp', platform: ''}));
+                this.api.login(null, {refresh: true}, {});
+                expect(tokenRequests(this.xhr).length).toBe(2);
+            });
+
+            it('Y3: login({refresh}) joining a refresh between retries returns a request', function() {
+                delete window.crosstab;
+                this.api.records('read', 'Accounts', null, null, this.cb);
+                this.xhr.requests[0].respond(401, json, invalidGrant);
+                tokenRequests(this.xhr)[0].respond(503, headers({'Retry-After': '10'}), qrrBody);
+                let joined = this.api.login(null, {refresh: true}, {});
+                expect(joined).not.toBeNull();
+                expect(joined.uid).toBeDefined();
+            });
+
+
+            it('V1: a refresh with a caller-given token of another session does not take over the queue', function() {
+                delete window.crosstab;
+                this.api.records('read', 'Accounts', null, null, this.cb);
+                this.xhr.requests[0].respond(401, json, invalidGrant);
+                tokenRequests(this.xhr)[0].respond(503, headers({'Retry-After': '10'}), qrrBody);
+                // finish-impersonation: the admin's token; the impersonated one is stored.
+                this.api.login(null, {refresh: true, refresh_token: 'admin'}, {});
+                sinon.assert.calledWith(this.cb.error, sinon.match({textStatus: 'abort'}));
+                _.last(tokenRequests(this.xhr)).respond(200, json, tokens);
+                expect(replaysOf(this.xhr, '/rest/v10/Accounts').length).toBe(1);
+            });
+
+
+        });
+
+        it('R39: each queued request gets the refresh failure on its own request', function() {
+            let bugs = {success: sinon.spy(), error: sinon.spy(), complete: sinon.spy()};
+            this.api.records('read', 'Accounts', null, null, this.cb);
+            this.xhr.requests[0].respond(401, json, invalidGrant);
+            this.api.records('read', 'Bugs', null, null, bugs);
+            _.last(this.xhr.requests).respond(401, json, invalidGrant);
+            tokenRequests(this.xhr)[0].respond(500, json, JSON.stringify({error: 'fatal_error'}));
+
+            expect(this.cb.error.getCall(0).args[0].request.params.url).toBe('/rest/v10/Accounts');
+            expect(bugs.error.getCall(0).args[0].request.params.url).toBe('/rest/v10/Bugs');
+        });
+
+        it('R42: a replay rejected again does not cancel a second refresh in progress', function() {
+            window.crosstab = fakeCrosstab(true);
+            let api = Api.createInstance({serverUrl: '/rest/v10', keyValueStore: this.storage});
+            api.setRefreshTokenSuccessCallback(function(c) {
+                c();
+            });
+            api.records('read', 'Accounts', null, null, this.cb);
+            this.xhr.requests[0].respond(401, json, invalidGrant);
+            tokenRequests(this.xhr)[0].respond(200, json,
+                JSON.stringify({access_token: 'a2', refresh_token: 'r2', download_token: 'd2'}));
+            let replay = _.last(this.xhr.requests);
+            // Another request starts a second refresh before the replay answers.
+            api.records('read', 'Bugs', null, null, {});
+            _.last(this.xhr.requests).respond(401, json, invalidGrant);
+            _.last(tokenRequests(this.xhr)).respond(503, headers({'Retry-After': '10'}), qrrBody);
+            replay.respond(401, json, invalidGrant);
+
+            let statuses = _.map(window.crosstab.sent, function(s) {
+                return s[1];
+            });
+            // The replay waits for the second refresh instead of ending it.
+            expect(statuses).not.toContain('cancel');
+            sinon.assert.notCalled(this.cb.error);
+            sinon.assert.notCalled(this.cutSpy);
+        });
+
     });
 
     describe('signup', function() {
