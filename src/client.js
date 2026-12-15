@@ -15,6 +15,186 @@ var _bulkQueues = {};
 var _state = {};
 
 /**
+ * Defaults for retrying a refused token refresh (see `login()`).
+ *
+ * `budget` is the total wall time, from the first attempt, that a refresh may
+ * keep retrying; `maxDelay` caps a single wait before jitter (the
+ * `Retry-After` hint is clamped to it); `defaultDelay` is used when the server
+ * sends no hint; `jitter` spreads a wait by at most that fraction of it.
+ *
+ * @type {Object}
+ */
+var _refreshRetryDefaults = {
+    budget: 300000,
+    maxDelay: 60000,
+    defaultDelay: 5000,
+    jitter: 0.5,
+};
+
+/**
+ * Whether a refused token refresh leaves the stored tokens valid.
+ *
+ * Throttling (429), server errors and maintenance (5xx), timeouts, aborts and
+ * network failures (status 0) say nothing about the tokens; any other 4xx --
+ * including a 403 for a deactivated or locked-out user -- means they are no
+ * good.
+ *
+ * @param {HttpError} error The error.
+ * @return {boolean} `true` when the tokens must be kept.
+ */
+var _refreshKeepsTokens = function(error) {
+    var status = Number(error && error.status) || 0;
+    return status === 0 || status === 429 || status >= 500;
+};
+
+/**
+ * The `Retry-After` hint of an error, in milliseconds: delta-seconds or an
+ * HTTP-date. Anything else is no hint.
+ *
+ * @param {HttpError} error The error.
+ * @return {number|null} The hint, or `null` when there is none to read.
+ */
+var _retryAfterMs = function(error) {
+    var xhr = error && error.request && error.request.xhr;
+    var value = xhr && _.isFunction(xhr.getResponseHeader) ? xhr.getResponseHeader('Retry-After') : null;
+    if (value === null || value === undefined || value === '') {
+        return null;
+    }
+    if (/^\s*\d+\s*$/.test(value)) {
+        return parseInt(value, 10) * 1000;
+    }
+    // Date.parse would also accept junk such as "1.5" as a date long past.
+    if (!/^\s*[A-Za-z]{3},\s/.test(value) || !/GMT\s*$/.test(value)) {
+        return null;
+    }
+    var at = Date.parse(value);
+    return isNaN(at) ? null : Math.max(0, at - Date.now());
+};
+
+/**
+ * Whether a refused token refresh is worth retrying: the Quick Repair &
+ * Rebuild gate, or a throttle/maintenance response that says when to retry.
+ * A 400/401 is never retried, whatever headers it carries.
+ *
+ * @param {HttpError} error The error.
+ * @return {boolean} `true` when the refresh should be retried.
+ */
+var _isRetryableRefreshError = function(error) {
+    var status = String(error && error.status);
+    if (status === '503' && error.code === 'qrr_in_progress') {
+        return true;
+    }
+    return (status === '503' || status === '429') && _retryAfterMs(error) !== null;
+};
+
+/**
+ * Reports an app handler's exception without aborting the caller.
+ *
+ * @param {Error} e The exception.
+ * @private
+ */
+var _throwLater = function(e) {
+    setTimeout(function() {
+        throw e;
+    }, 0);
+};
+
+/**
+ * Callbacks that call `first`'s, then `second`'s, for each event.
+ *
+ * @param {Object} first Callbacks.
+ * @param {Object} second Callbacks.
+ * @return {Object} The joined callbacks.
+ * @private
+ */
+var _joinCallbacks = function(first, second) {
+    var joined = {};
+    // A side without `cancel` is failed as aborted, as `login()` would.
+    var cancelOf = function(cb) {
+        if (cb.cancel) {
+            cb.cancel();
+            return;
+        }
+        try {
+            if (cb.error) {
+                cb.error(_syntheticError(0, null, 'abort'));
+            }
+        } finally {
+            if (cb.complete) {
+                cb.complete();
+            }
+        }
+    };
+    joined.cancel = function() {
+        try {
+            cancelOf(first);
+        } catch (e) {
+            _throwLater(e);
+        }
+        try {
+            cancelOf(second);
+        } catch (e) {
+            _throwLater(e);
+        }
+    };
+    _.each(['success', 'error', 'complete'], function(name) {
+        if (!first[name] && !second[name]) {
+            return;
+        }
+        joined[name] = function() {
+            // One caller's throwing handler must not leave the other unsettled.
+            if (first[name]) {
+                try {
+                    first[name].apply(this, arguments);
+                } catch (e) {
+                    _throwLater(e);
+                }
+            }
+            if (second[name]) {
+                second[name].apply(this, arguments);
+            }
+        };
+    });
+    return joined;
+};
+
+/**
+ * Builds an error the server did not send: a refresh that ended because the
+ * session did (`401 invalid_grant`), or one that was cancelled (`0`, abort).
+ *
+ * @param {number} status The HTTP status to report.
+ * @param {string} [code] The error code to report.
+ * @param {string} [textStatus] The jQuery text status.
+ * @param {Object} [extra] What else to report.
+ * @param {string} [extra.message] The error message.
+ * @param {string} [extra.retryAfter] The `Retry-After` header.
+ * @param {Object} [extra.headers] Other response headers, by name.
+ * @return {HttpError} The error.
+ * @private
+ */
+var _syntheticError = function(status, code, textStatus, extra) {
+    extra = extra || {};
+    var body = _.omit({error: code, error_message: extra.message}, function(v) {
+        return !v;
+    });
+    return new HttpError({
+        xhr: {
+            status: status,
+            responseText: _.isEmpty(body) ? '' : JSON.stringify(body),
+            getResponseHeader: function(h) {
+                if (h === 'Content-Type') {
+                    return 'application/json';
+                }
+                if (h === 'Retry-After' && extra.retryAfter) {
+                    return extra.retryAfter;
+                }
+                return (extra.headers && extra.headers[h]) || null;
+            },
+        },
+    }, textStatus || 'error');
+};
+
+/**
  * Represents AJAX error.
  *
  * See Jquery/Zepto documentation for details.
@@ -330,6 +510,21 @@ function SugarApi(args) {
     _timeout = ((args && args.timeout) || 30) * 1000;
     _externalLogin = false;
     _allowBulk = !(args && args.disableBulkApi);
+    // Only finite values in range override a default: NaN turns the retry
+    // off, and a delay of 0 or less retries in a tight loop.
+    var _refreshRetry = _.clone(_refreshRetryDefaults);
+    _.each(args && args.refreshRetry, function(value, key) {
+        var valid = _.has(_refreshRetryDefaults, key) && _.isFinite(value) &&
+            (key === 'jitter' ? value >= 0 && value <= 1 : value > 0);
+        if (valid) {
+            _refreshRetry[key] = value;
+        }
+    });
+    // Cancels the token refresh in progress in `login()`, if any.
+    var _cancelRefreshRetry = null;
+    // The follower wait now current, if any: an older one's cap timer or
+    // listener must not settle a later refresh's queue.
+    var _crossTabWait = null;
 
     if (args && args.externalLoginUICallback && _.isFunction(args.externalLoginUICallback)) {
         _externalLoginUICallback = args.externalLoginUICallback;
@@ -394,22 +589,55 @@ function SugarApi(args) {
                 return;
             }
             var error = new HttpError(request, textStatus, errorThrown);
-            var onError = function() {
-                // Either regular request failed or token refresh failed
+            var onError = function(refreshError) {
+                // Either regular request failed or token refresh failed.
+                // A refresh that left the tokens valid (maintenance,
+                // throttling, a server error) is what callers must see; one
+                // that cleared them reports the original 401, which is what
+                // sends the user to sign in.
+                var keepsTokens = refreshError && _refreshKeepsTokens(refreshError);
+                var reportFor = function(req) {
+                    if (!keepsTokens) {
+                        return error;
+                    }
+                    // The caller's own request (never the token request and
+                    // its refresh token), answered by the refresh response,
+                    // so its status and Retry-After/X-RateLimit-* headers read
+                    // consistently. Built per request: each queued caller
+                    // gets its own.
+                    var answered = Object.create(req);
+                    answered.xhr = refreshError.request && refreshError.request.xhr;
+                    return _.extend(Object.create(HttpError.prototype), _.pick(refreshError,
+                        'status', 'responseText', 'textStatus', 'errorThrown', 'payload', 'code', 'message'
+                    ), {request: answered});
+                };
+
                 // Call original error callback
                 if (!_rqueue.length || self.refreshingToken(request.params.url) || !self.isRequestInQueue(request)) {
                     if (callbacks.error) {
-                        callbacks.error(error);
+                        callbacks.error(reportFor(request));
                     }
                     else if ($.isFunction(self.defaultErrorHandler)) {
-                        self.defaultErrorHandler(error);
+                        self.defaultErrorHandler(reportFor(request));
                     }
                 } else {
                     // Token refresh failed
                     // Call original error callback for all queued requests
+                    // Each one, even if a handler throws: `complete` drains them.
                     for (var i = 0; i < _rqueue.length; ++i) {
-                        if (_rqueue[i]._oerror) _rqueue[i]._oerror(error);
+                        try {
+                            if (_rqueue[i]._oerror) _rqueue[i]._oerror(reportFor(_rqueue[i]));
+                        } catch (e) {
+                            _throwLater(e);
+                        }
                     }
+                }
+
+                // A refresh still in progress in `login()` -- this is its
+                // attempt that is being retried, or another auth request
+                // (sudo, BWC login, ...) failing meanwhile -- must not end it.
+                if (error.refreshRetryScheduled || _cancelRefreshRetry || _crossTabWait) {
+                    return;
                 }
                 // duplicated due to other types of authentication
                 self.setRefreshingToken(false);
@@ -433,6 +661,33 @@ function SugarApi(args) {
 
                 self.setRefreshingToken(true);
 
+                // Fails the given queued requests as aborted, then completes
+                // them, every one even if a handler throws: a request left
+                // queued would replay under the next session's token.
+                var abortQueued = function(queued) {
+                    _.each(queued, function(q) {
+                        try {
+                            if (q._oerror) {
+                                // Not the queued request's own 401 response.
+                                var aborted = Object.create(q);
+                                aborted.xhr = {status: 0};
+                                q._oerror(new HttpError(aborted, 'abort', 'abort'));
+                            }
+                        } catch (e) {
+                            _throwLater(e);
+                        }
+                    });
+                    _.each(queued, function(q) {
+                        try {
+                            if (q._ocomplete) {
+                                q._ocomplete.call(q, q);
+                            }
+                        } catch (e) {
+                            _throwLater(e);
+                        }
+                    });
+                };
+
                 var refreshCallbacks = {
                     complete: function() {
 
@@ -452,17 +707,48 @@ function SugarApi(args) {
                     success: function() {
                         self.setRefreshingToken(false);
                         refreshFailed = false;
+                        var refreshed = self.getOAuthToken();
+                        // This refresh's queue: a 401 from here on starts a
+                        // refresh of its own, with a queue of its own.
+                        var mine = _rqueue.splice(0, _rqueue.length);
                         _refreshTokenSuccess(function() {
-                            // Repeat original requests
-                            r = _rqueue.shift();
-                            while (r) {
-                                r._dequeuing = true;
-                                r.execute(self.getOAuthToken());
-                                r = _rqueue.shift();
+                            // The app may call back later: a sign-in in
+                            // between makes the queue another user's.
+                            if (self.getOAuthToken() !== refreshed) {
+                                abortQueued(mine);
+                                return;
                             }
+                            // Repeat original requests
+                            // Out of `_rqueue` now: a replay that throws is
+                            // settled here, and the rest still replay.
+                            _.each(mine, function(q) {
+                                q._dequeuing = true;
+                                try {
+                                    q.execute(self.getOAuthToken());
+                                } catch (e) {
+                                    _throwLater(e);
+                                    abortQueued([q]);
+                                }
+                            });
                         });
                     },
-                    error: onError,
+                    // The queue's refresh is over, whatever else runs in this
+                    // tab: the flag is the queue's.
+                    error: function(refreshError) {
+                        try {
+                            onError(refreshError);
+                        } finally {
+                            self.setRefreshingToken(false);
+                        }
+                    },
+                    // The refresh was cancelled (sign-in, sign-out, reset):
+                    // fail the queued requests as aborted, so callers
+                    // waiting on success/error settle, then complete them.
+                    cancel: function() {
+                        self.setRefreshingToken(false);
+                        refreshFailed = true;
+                        abortQueued(_rqueue.splice(0, _rqueue.length));
+                    },
                 };
 
                 if (!('crosstab' in window) || !crosstab.supported) {
@@ -470,26 +756,117 @@ function SugarApi(args) {
                         complete: refreshCallbacks.complete,
                         success: refreshCallbacks.success,
                         error: refreshCallbacks.error,
+                        cancel: refreshCallbacks.cancel,
                     });
                     return;
                 }
 
                 crosstab(function() {
-                    crosstab.on('auth:refresh:complete', function(event) {
+                    // A wait whose flag was cleared without an answer (a
+                    // failing sudo/BWC auth request) is retired here, never
+                    // mid-emit: this one now answers the shared queue.
+                    if (_crossTabWait) {
+                        _crossTabWait.retire();
+                    }
+                    var wait = {};
+                    _crossTabWait = wait;
+                    var onAnswer;
+                    // Set by this run's success/error: a 'complete' before
+                    // it ends an earlier run, not this one.
+                    var answered = false;
+                    // No answer by then (the master tab closed): release the
+                    // queue rather than hold every request until reload.
+                    var capDelay = _refreshRetry.budget + 2 * _refreshRetry.maxDelay;
+                    // With the tokens still stored, ask once more (a new
+                    // master may have taken over) before aborting the queue.
+                    var askedAgain = false;
+                    // This tab promoted to master while it waits (the master
+                    // closed): no tab is left to answer, so refresh here.
+                    var onPromoted = function() {
+                        if (_crossTabWait === wait && !answered) {
+                            crosstab.broadcastMaster('auth:refresh');
+                        }
+                    };
+                    var unlisten = function() {
+                        crosstab.off('auth:refresh:complete', onAnswer);
+                        crosstab.off('becomeMaster', onPromoted);
+                    };
+                    var onCap = function() {
+                        capTimer = null;
+                        if (_crossTabWait !== wait) {
+                            unlisten();
+                            return;
+                        }
+                        if (!askedAgain && !answered && _keyValueStore &&
+                            _keyValueStore.get('AuthRefreshToken')
+                        ) {
+                            askedAgain = true;
+                            capTimer = setTimeout(onCap, capDelay);
+                            crosstab.broadcastMaster('auth:refresh');
+                            return;
+                        }
+                        unlisten();
+                        _crossTabWait = null;
+                        refreshCallbacks.cancel();
+                    };
+                    var capTimer = setTimeout(onCap, capDelay);
+                    wait.retire = function() {
+                        if (capTimer) {
+                            clearTimeout(capTimer);
+                            capTimer = null;
+                        }
+                        unlisten();
+                    };
+                    // The session ended here (sign-out, sign-in, finish
+                    // impersonation): release the queue now, not when the
+                    // master answers.
+                    wait.cancel = function() {
+                        wait.retire();
+                        if (_crossTabWait === wait) {
+                            _crossTabWait = null;
+                            refreshCallbacks.cancel();
+                        }
+                    };
+                    onAnswer = function(event) {
                         var status = event.data;
+                        // A wait another refresh replaced: drop out quietly.
+                        if (_crossTabWait !== wait) {
+                            return;
+                        }
                         switch (status) {
                             case 'success':
+                                answered = true;
                                 refreshCallbacks.success();
                                 break;
                             case 'error':
-                                refreshCallbacks.error();
+                                answered = true;
+                                // A master clears the stored tokens before it
+                                // says 'error' when they are no good. Still
+                                // stored, it kept them (refused, or cancelled
+                                // after a token change): abort the queue, so
+                                // no 401 makes the app reset every tab.
+                                if (_keyValueStore && _keyValueStore.get('AuthRefreshToken')) {
+                                    refreshCallbacks.cancel();
+                                } else {
+                                    refreshCallbacks.error();
+                                }
                                 break;
                             case 'complete':
+                                if (!answered) {
+                                    break;
+                                }
+                                if (capTimer) {
+                                    clearTimeout(capTimer);
+                                    capTimer = null;
+                                }
+                                _crossTabWait = null;
                                 refreshCallbacks.complete();
-                                crosstab.off('auth:refresh:complete');
+                                unlisten();
                                 break;
                         }
-                    });
+                    };
+                    crosstab.on('auth:refresh:complete', onAnswer);
+                    crosstab.on('becomeMaster', onPromoted);
                     crosstab.broadcastMaster('auth:refresh');
                 });
             } else if (self.needQueue(request.params.url)) {
@@ -663,9 +1040,13 @@ function SugarApi(args) {
 
                 _requests[request.uid] = null;
 
-                // Do not call complete callback if we are in token refresh loop
-                // We'll call complete callback once the refresh completes
-                if (!_refreshingToken && callbacks.complete) {
+                // Do not call complete callback for a request queued by the
+                // token refresh loop: it is called once the refresh completes.
+                // Others finishing meanwhile (a refresh may wait minutes)
+                // complete as usual. A sign-in diverted to external login is
+                // not queued but waits for the popup, as before.
+                if (callbacks.complete && (!_refreshingToken ||
+                    (_rqueue.indexOf(request) === -1 && !request._externalSignIn))) {
                     callbacks.complete(request);
                 }
             };
@@ -1004,7 +1385,7 @@ function SugarApi(args) {
          * @returns {null|string}
          * @private
          */
-        _getToken: function (tokenStorageKey, localToken) {
+        _getToken: function(tokenStorageKey, localToken) {
             if (_keyValueStore) {
                 localToken = _keyValueStore.get(tokenStorageKey);
             }
@@ -1650,15 +2031,53 @@ function SugarApi(args) {
          * @param {Object} [data] extra data to be passed in login request
          *   such as client user agent, etc.
          * @param {Object} [callbacks] callback object.
+         *   For a refresh (`data.refresh`) refused by maintenance or a
+         *   throttle that says when to retry, the refresh is retried within
+         *   a budget and the callbacks fire once, for the final attempt.
+         *   A refused refresh clears the tokens only when the server rejected
+         *   them (a 4xx other than 429); a failed sign-in always does.
+         *   `callbacks.cancel()`, when given, is called instead of `error`
+         *   and `complete` if the refresh is cancelled (see
+         *   `cancelRefreshRetry()`). The returned request is the latest
+         *   attempt (for a refresh that joined or was released by one in
+         *   progress, that one's): stop a retrying refresh with
+         *   `cancelRefreshRetry()`.
          * @return {HttpRequest} The AJAX request.
          * @memberOf Api
          * @instance
          */
         login: function(credentials, data, callbacks) {
             var payload, success, error, method, url, self = this;
+            var isRefresh = !!(data && data.refresh);
 
             credentials = credentials || {};
             callbacks = callbacks || {};
+
+            // A new sign-in or refresh supersedes a refresh in progress.
+            if (isRefresh) {
+                if (_cancelRefreshRetry) {
+                    // The session is that of the token this refresh sends,
+                    // not the stored one: finish-impersonation passes the
+                    // admin's while the impersonated user's is stored.
+                    var sends = data.refresh_token || this.getRefreshToken();
+                    // Same session: join the refresh in flight rather than
+                    // restart it -- an aborted attempt may already have
+                    // rotated the token server-side.
+                    if (_cancelRefreshRetry.token() === sends) {
+                        return _cancelRefreshRetry.join(callbacks);
+                    }
+                    // The running refresh sends another session's token than
+                    // the stored one (finish-impersonation): it goes on, and
+                    // this one, of the session being left, is released.
+                    if (_cancelRefreshRetry.switching && _cancelRefreshRetry.token() !== this.getRefreshToken()) {
+                        return _cancelRefreshRetry.refuse(callbacks);
+                    }
+                    // Another session's queue is not this refresh's to answer.
+                    this.cancelRefreshRetry();
+                }
+            } else {
+                this.cancelRefreshRetry();
+            }
 
             success = function(data) {
                 _resetAuth(data);
@@ -1680,7 +2099,12 @@ function SugarApi(args) {
             };
 
             error = function(error) {
-                _resetAuth();
+                // A failed sign-in always clears what is stored. A refused
+                // refresh keeps the tokens through maintenance, throttling,
+                // server errors and timeouts: they say nothing about them.
+                if (!isRefresh || !_refreshKeepsTokens(error)) {
+                    _resetAuth();
+                }
                 if (callbacks.error) callbacks.error(error);
             };
 
@@ -1708,11 +2132,260 @@ function SugarApi(args) {
             url = this.buildURL('oauth2', 'token', payload, {
                 platform: _platform,
             });
-            return this.call(method, url, payload, {
-                success: success,
-                error: error,
-                complete: callbacks.complete,
-            });
+
+            if (!isRefresh) {
+                return this.call(method, url, payload, {
+                    success: success,
+                    error: error,
+                    complete: callbacks.complete,
+                });
+            }
+
+            // A refresh refused by the Quick Repair & Rebuild gate, or by a
+            // throttle that says when to come back, is retried within the
+            // budget. Callbacks fire once, for the final attempt only, so the
+            // request queue is neither flushed early nor completed twice.
+            var deadline = Date.now() + _refreshRetry.budget;
+            var retryScheduled = false;
+            var cancelled = false;
+            var timer = null;
+            var inFlight = null;
+            var lastRequest = null;
+            var cancel;
+            var endChain = function() {
+                if (_cancelRefreshRetry === cancel) {
+                    _cancelRefreshRetry = null;
+                }
+            };
+            // Ended by giveUp: the request's own complete must not run too.
+            var settled = false;
+            var giveUp = function(err) {
+                settled = true;
+                endChain();
+                retryScheduled = false;
+                err.refreshRetryScheduled = false;
+                // Completed even if the caller's error handler throws:
+                // `settled` stops the request's own complete from doing it.
+                try {
+                    error(err);
+                } finally {
+                    if (callbacks.complete) callbacks.complete();
+                }
+            };
+            // Cancelled by sign-in, sign-out, a reset or another refresh:
+            // stop waiting, abort an attempt in flight (so a late response
+            // can't write tokens back), and release the queue.
+            cancel = function() {
+                cancelled = true;
+                if (timer) {
+                    clearTimeout(timer);
+                    timer = null;
+                }
+                if (inFlight) {
+                    self.abortRequest(inFlight.uid);
+                    inFlight = null;
+                }
+                endChain();
+                retryScheduled = false;
+                // The caller's way of releasing its queue without errors
+                // (the session it served is over); otherwise fail as aborted.
+                if (callbacks.cancel) {
+                    callbacks.cancel();
+                } else {
+                    giveUp(_syntheticError(0, null, 'abort'));
+                }
+            };
+            // The stored refresh token this refresh, and its queue, belong to.
+            var startStored = self.getRefreshToken();
+            // The session of a refresh is that of the token it sends.
+            cancel.token = function() {
+                return payload.refresh_token;
+            };
+            // Started with a caller-given token of another session.
+            cancel.switching = payload.refresh_token !== startStored;
+            cancel.join = function(more) {
+                callbacks = _joinCallbacks(callbacks, more);
+                return lastRequest;
+            };
+            // Released as cancelled, or failed as aborted, without touching
+            // this refresh.
+            cancel.refuse = function(other) {
+                if (other.cancel) {
+                    other.cancel();
+                } else {
+                    try {
+                        if (other.error) other.error(_syntheticError(0, null, 'abort'));
+                    } finally {
+                        if (other.complete) other.complete();
+                    }
+                }
+                return lastRequest;
+            };
+            _cancelRefreshRetry = cancel;
+
+            // The stored token changed while an attempt was out: signed out
+            // elsewhere is a 401 that sends the user to sign in; a sign-in or
+            // rotation elsewhere makes the queue another session's.
+            var endedElsewhere = function() {
+                if (self.getRefreshToken()) {
+                    cancel();
+                } else {
+                    giveUp(_syntheticError(401, 'invalid_grant'));
+                }
+            };
+
+            var attempt = function(lastError) {
+                retryScheduled = false;
+                if (lastError) {
+                    // Read the stored token per attempt: another tab may
+                    // have rotated it, or signed out, while this one waited.
+                    var stored = self.getRefreshToken();
+                    if (!stored) {
+                        giveUp(_syntheticError(401, 'invalid_grant'));
+                        return;
+                    }
+                    // Another tab signed in or rotated it: the queue may be
+                    // another user's now, so end rather than refresh as them.
+                    if (stored !== startStored) {
+                        cancel();
+                        return;
+                    }
+                }
+                var answered = false;
+                // A send that throws (a beforeSend hook, a bad URL) must end
+                // the chain, or the tab stays refreshing with a dead chain.
+                try {
+                    inFlight = self.call(method, url, payload, {
+                        success: function(response) {
+                            answered = true;
+                            inFlight = null;
+                            if (cancelled) return;
+                            // The session changed while this attempt was out
+                            // (sign-in or sign-out in another tab): its tokens
+                            // and its queue belong to a session that is over.
+                            if (_keyValueStore && self.getRefreshToken() !== startStored) {
+                                endedElsewhere();
+                                return;
+                            }
+                            endChain();
+                            success(response);
+                        },
+                        error: function(err) {
+                            answered = true;
+                            inFlight = null;
+                            if (cancelled) return;
+                            // As on success: a refusal of a token another tab
+                            // already replaced says nothing about the new one,
+                            // which clearing would sign out of every tab.
+                            if (_keyValueStore && self.getRefreshToken() !== startStored) {
+                                endedElsewhere();
+                                return;
+                            }
+                            var delay = _isRetryableRefreshError(err) ? self.refreshRetryDelay(err) : null;
+                            if (delay !== null && Date.now() + delay <= deadline) {
+                                retryScheduled = true;
+                                err.refreshRetryScheduled = true;
+                                timer = setTimeout(function() {
+                                    timer = null;
+                                    attempt(err);
+                                }, delay);
+                                return;
+                            }
+                            endChain();
+                            error(err);
+                        },
+                        complete: function(request) {
+                            if (settled) return;
+                            // Aborted from outside the chain (abortRequest): the
+                            // error handler skips aborts, so end the refresh here
+                            // as a cancellation rather than leave it running.
+                            if (!cancelled && !retryScheduled && request &&
+                                (request.aborted || (request.xhr && request.xhr.aborted))) {
+                                cancel();
+                                return;
+                            }
+                            if (cancelled || retryScheduled) {
+                                return;
+                            }
+                            inFlight = null;
+                            endChain();
+                            // Diverted (external login): neither success nor
+                            // error came. The popup replays or fails the queue,
+                            // as in 9c8fcd8, so it is not completed here.
+                            if (!answered) return;
+                            if (callbacks.complete) callbacks.complete(request);
+                        },
+                    });
+                } catch (e) {
+                    inFlight = null;
+                    if (!lastError) {
+                        endChain();
+                        throw e;
+                    }
+                    _throwLater(e);
+                    giveUp(lastError);
+                    return null;
+                }
+                lastRequest = inFlight;
+                return inFlight;
+            };
+            return attempt();
+        },
+
+        /**
+         * Cancels a token refresh in progress (waiting to retry or in
+         * flight), failing its queue as aborted. Called on sign-in, sign-out
+         * and `resetAuth()`, so a refresh can neither outlive the session nor
+         * write tokens back after it ended.
+         *
+         * @memberOf Api
+         * @instance
+         */
+        cancelRefreshRetry: function() {
+            // A handler that throws must not cut short the sign-out, reset or
+            // sign-in calling this: it is reported once this call is over.
+            if (_cancelRefreshRetry) {
+                try {
+                    _cancelRefreshRetry();
+                } catch (e) {
+                    _throwLater(e);
+                }
+            }
+            // A tab waiting on another tab's refresh stops waiting too.
+            if (_crossTabWait) {
+                try {
+                    _crossTabWait.cancel();
+                } catch (e) {
+                    _throwLater(e);
+                }
+            }
+        },
+
+        /**
+         * How long to wait before retrying a refused token refresh.
+         *
+         * The server's `Retry-After` hint (or `refreshRetry.defaultDelay`
+         * without one), clamped to 1 s .. `refreshRetry.maxDelay`, spread
+         * upward by `refreshRetry.jitter` -- past the cap, so a wait is never
+         * shorter than the hint -- or downward for a hint over the cap, which
+         * is not honoured anyway. Either way clients don't retry in lockstep.
+         *
+         * @param {HttpError} error The refused refresh.
+         * @return {number} The delay in milliseconds.
+         * @memberOf Api
+         * @instance
+         * @private
+         */
+        refreshRetryDelay: function(error) {
+            var hint = _retryAfterMs(error);
+            var base = hint === null ? _refreshRetry.defaultDelay : hint;
+            base = Math.max(Math.min(Math.max(base, 1000), _refreshRetry.maxDelay), 1000);
+            var spread = base * _refreshRetry.jitter * Math.random();
+            if (hint !== null && hint > _refreshRetry.maxDelay) {
+                return Math.max(Math.round(base - spread / 2), 1000);
+            }
+            // Never sooner than the hint, so the spread may pass the cap.
+            return Math.round(base + spread);
         },
 
         /**
@@ -1783,7 +2456,19 @@ function SugarApi(args) {
                 if (originalComplete) originalComplete();
             };
 
-            return this.call('create', url, payload, callbacks, options);
+            // Sent with the tokens, so the server still revokes them.
+            var request = this.call('create', url, payload, callbacks, options);
+            // Cleared from storage before the refresh is cancelled: a master
+            // says 'error' on the cancel, and other tabs must read that as a
+            // sign-out (401), not as a refusal that kept the tokens.
+            if (_keyValueStore) {
+                _keyValueStore.cut('AuthAccessToken');
+                _keyValueStore.cut('AuthRefreshToken');
+                _keyValueStore.cut('DownloadToken');
+            }
+            this.cancelRefreshRetry();
+
+            return request;
         },
 
         /**
@@ -1916,6 +2601,7 @@ function SugarApi(args) {
          * @instance
          */
         resetAuth: function() {
+            this.cancelRefreshRetry();
             _resetAuth();
         },
 
@@ -1947,7 +2633,10 @@ function SugarApi(args) {
          * @instance
          */
         needQueue: function(url) {
-            return _refreshingToken && !this.isAuthRequest(url);    // must not be auth request
+            // Auth requests other than the token and logout ones (BWC login,
+            // sudo, ...) wait for the refresh too: failed, they would reset auth.
+            return _refreshingToken && !this.isLoginRequest(url) &&
+                !new RegExp('\/oauth2\/logout').test(url);
         },
 
         /**
@@ -2019,6 +2708,9 @@ function SugarApi(args) {
 
             if (!self.isLoginRequest(request.params.url)) {
                 _rqueue.push(request);
+            } else if (!/"grant_type":"refresh_token"/.test(request.params.data || '')) {
+                // A sign-in, not a refresh: its complete waits for the popup.
+                request._externalSignIn = true;
             }
             // don't try to reauth again from here
             self.setRefreshingToken(true);
